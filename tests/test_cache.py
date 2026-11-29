@@ -6,8 +6,8 @@ from axiom.models import CacheLookupRequest, CacheWriteRequest
 from axiom.storage import InMemoryStorage
 
 
-def test_definition_of_done_test_a_exact_same_request():
-    """Test A: Exact same request: MISS -> WRITE -> HIT."""
+def test_exact_same_request_misses_then_hits():
+    """Exact same request: MISS -> WRITE -> HIT."""
     cache = AxiomCache(storage=InMemoryStorage())
 
     req = CacheLookupRequest(
@@ -46,8 +46,8 @@ def test_definition_of_done_test_a_exact_same_request():
     assert res_hit.similarity >= 0.95
 
 
-def test_definition_of_done_test_b_semantic_safe_hit():
-    """Test B: Semantically equivalent request: MISS -> WRITE -> semantic SAFE HIT."""
+def test_paraphrased_query_with_same_state_args_hits():
+    """Semantically equivalent request with equal (after normalization) state args hits."""
     cache = AxiomCache(storage=InMemoryStorage())
 
     # Write initial record by Bot A
@@ -80,11 +80,9 @@ def test_definition_of_done_test_b_semantic_safe_hit():
     assert res.similarity is not None
 
 
-def test_definition_of_done_test_c_semantic_similar_different_date_safe_miss():
-    """
-    Test C: Semantically similar but different date:
-    Similarity is high, but argument compatibility is FALSE -> SAFE MISS!
-    """
+def test_similar_query_with_different_date_misses():
+    """Near-identical wording but a different date: the arg hash differs, so it must miss
+    even though the semantic similarity of the two queries is far above the threshold."""
     cache = AxiomCache(storage=InMemoryStorage())
 
     # Stored record for September 4
@@ -114,14 +112,20 @@ def test_definition_of_done_test_c_semantic_similar_different_date_safe_miss():
     # MUST BE A SAFE MISS
     assert res.hit is False
     assert res.reason == "argument_mismatch"
-    assert res.best_similarity_seen is not None
-    assert res.best_similarity_seen > 0.75, f"Expected high similarity but got {res.best_similarity_seen}"
+
+    # The texts alone would have passed the semantic threshold.
+    if cache.embeddings.backend == "model":
+        sim = cache.embeddings.cosine_similarity(
+            cache.embeddings.embed("Find FAA restrictions around Boca Chica for September 4"),
+            cache.embeddings.embed(query_sept_5.query),
+        )
+        assert sim > cache.similarity_threshold, f"Expected high similarity but got {sim}"
 
 
 def test_fail_open_on_internal_exception():
     """Cache failure must fail open (return safe miss) rather than throw."""
     class BrokenStorage(InMemoryStorage):
-        def get_candidates(self, domain: str, tool_name: str):
+        def get_by_hash(self, domain: str, tool_name: str, arg_hash: str):
             raise RuntimeError("Database disk corruption simulation")
 
     cache = AxiomCache(storage=BrokenStorage())

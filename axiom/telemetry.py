@@ -7,6 +7,7 @@ real latency savings and maintaining a live event stream.
 from __future__ import annotations
 import threading
 import time
+from collections import deque
 from typing import Any, Dict, List, Optional
 from axiom.models import EventType, TelemetryEvent
 
@@ -17,12 +18,10 @@ class TelemetryLogger:
     def __init__(self, max_events: int = 1000):
         self._lock = threading.RLock()
         self._max_events = max_events
-        self._events: List[TelemetryEvent] = []
-        # Baseline execution latencies observed per tool (for computing real time saved)
-        self._baseline_tool_latencies_ms: Dict[str, float] = {
-            "expensive_browser_lookup": 8500.0,
-            "default": 8000.0,
-        }
+        self._events: "deque[TelemetryEvent]" = deque(maxlen=max_events)
+        # Most recent *observed* upstream execution latency per tool. Time-saved estimates
+        # use only these measured values; a tool never seen executing contributes 0.
+        self._baseline_tool_latencies_ms: Dict[str, float] = {}
 
     def record_event(
         self,
@@ -53,15 +52,13 @@ class TelemetryLogger:
                 self._baseline_tool_latencies_ms[tool_name] = latency_ms
 
             self._events.append(event)
-            if len(self._events) > self._max_events:
-                self._events.pop(0)
 
         return event
 
     def get_events(self, limit: int = 100, event_type: Optional[EventType] = None) -> List[TelemetryEvent]:
         """Get recent telemetry events in reverse chronological order."""
         with self._lock:
-            evts = self._events[:]
+            evts = list(self._events)
             if event_type is not None:
                 evts = [e for e in evts if e.event_type == event_type]
             return list(reversed(evts[-limit:]))
@@ -76,6 +73,8 @@ class TelemetryLogger:
             reason_counts: Dict[str, int] = {}
             invalidations = 0
             single_flight_waits = 0
+            tool_executions = 0
+            cache_errors = 0
             total_time_saved_ms = 0.0
 
             for ev in self._events:
@@ -84,9 +83,7 @@ class TelemetryLogger:
                     hits += 1
                     hit_latencies.append(ev.latency_ms)
                     # Baseline latency for this tool minus cache hit latency
-                    baseline = self._baseline_tool_latencies_ms.get(
-                        ev.tool_name or "", self._baseline_tool_latencies_ms["default"]
-                    )
+                    baseline = self._baseline_tool_latencies_ms.get(ev.tool_name or "", 0.0)
                     saved = max(0.0, baseline - ev.latency_ms)
                     total_time_saved_ms += saved
 
@@ -99,12 +96,15 @@ class TelemetryLogger:
                 elif ev.event_type == EventType.INVALIDATION:
                     invalidations += 1
 
+                elif ev.event_type == EventType.TOOL_EXECUTION:
+                    tool_executions += 1
+
+                elif ev.event_type == EventType.CACHE_ERROR:
+                    cache_errors += 1
+
                 elif ev.event_type == EventType.SINGLE_FLIGHT_WAIT:
                     single_flight_waits += 1
-                    baseline = self._baseline_tool_latencies_ms.get(
-                        ev.tool_name or "", self._baseline_tool_latencies_ms["default"]
-                    )
-                    total_time_saved_ms += baseline
+                    total_time_saved_ms += self._baseline_tool_latencies_ms.get(ev.tool_name or "", 0.0)
 
             hit_rate = (hits / total_lookups * 100.0) if total_lookups > 0 else 0.0
             avg_hit_latency = (sum(hit_latencies) / len(hit_latencies)) if hit_latencies else 0.0
@@ -120,6 +120,8 @@ class TelemetryLogger:
                 "estimated_latency_saved_sec": round(total_time_saved_ms / 1000.0, 2),
                 "invalidations_count": invalidations,
                 "single_flight_collapsed": single_flight_waits,
+                "upstream_executions": tool_executions,
+                "cache_errors": cache_errors,
                 "miss_reasons": reason_counts,
             }
 

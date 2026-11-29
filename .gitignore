@@ -13,3 +13,6 @@ build/
 .env
 axiom.db
 .hf_cache/
+axiom.db-wal
+axiom.db-shm
+.playwright-mcp/

@@ -17,7 +17,11 @@ import numpy as np
 # Ensure project root is in path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from axiom.cache import AxiomCache
+from axiom.compatibility import NORMALIZE_ALL, compute_arg_hash
 from axiom.embeddings import EmbeddingEngine
+from axiom.storage import InMemoryStorage
+from axiom.telemetry import TelemetryLogger
 
 # Dataset of 20 Curated Equivalent query pairs (ground truth = 1)
 # Demonstrates genuine semantic paraphrasing across different domains
@@ -93,131 +97,131 @@ UNRELATED_PAIRS = [
 ]
 
 
+
+# Structured (state) arguments a real tool would receive for each NEAR_MISS_PAIRS entry,
+# index-aligned. The free-text query is the semantic arg; these are the exact args.
+# Pairs whose natural tool is a free-text documentation search take only a `query`
+# (no structured args), so the hybrid pipeline has nothing extra to separate them with.
+NEAR_MISS_ARGS = [
+    ({"site": "faa.gov", "location": "Boca Chica", "date": "2026-09-04"}, {"site": "faa.gov", "location": "Boca Chica", "date": "2026-09-05"}),
+    ({"location": "Miami, FL"}, {"location": "Seattle, WA"}),
+    ({"ticker": "TSLA", "form": "10-K", "year": 2025}, {"ticker": "AAPL", "form": "10-K", "year": 2025}),
+    ({"ticker": "TSLA", "form": "10-K", "year": 2025}, {"ticker": "TSLA", "form": "10-Q", "year": 2025}),
+    ({"asset": "BTC", "currency": "USD"}, {"asset": "ETH", "currency": "USD"}),
+    ({"repo": "pallets/flask", "kind": "issues", "state": "open"}, {"repo": "pallets/flask", "kind": "pulls", "state": "open"}),
+    ({"location": "Boca Chica", "date": "2026-09-04"}, {"location": "Boca Chica", "date": "2026-09-18"}),
+    ({"flight": "DL402"}, {"flight": "UA402"}),
+    ({"flight": "DL402", "info": "departure_delay"}, {"flight": "DL402", "info": "baggage_claim"}),
+    ({"charge_id": "ch_12345"}, {"charge_id": "ch_99999"}),
+    ({"metric": "revenue", "limit": 10, "year": 2025}, {"metric": "revenue", "limit": 10, "year": 2024}),
+    ({"cuisine": "italian", "neighborhood": "Soho"}, {"cuisine": "japanese", "neighborhood": "Soho"}),
+    ({"index": "air_quality", "location": "downtown Los Angeles"}, {"index": "water_quality", "location": "downtown Los Angeles"}),
+    ({"env": "production", "node": "worker-3", "service": "docker"}, {"env": "staging", "node": "worker-3", "service": "docker"}),
+    ({"container": "web-app", "metric": "memory"}, {"container": "web-app", "metric": "cpu"}),
+    ({}, {}),  # AWS S3 vs IAM policy syntax: documentation search, query only
+    ({"base": "EUR", "quote": "USD"}, {"base": "GBP", "quote": "JPY"}),
+    ({"domain": "company.com", "record_type": "MX"}, {"domain": "company.com", "record_type": "TXT"}),
+    ({"location": "Boca Chica", "date": "2026-09-04"}, {"location": "Cape Canaveral", "date": "2026-09-04"}),
+    ({}, {}),  # Certbot renew vs revoke: documentation search, query only
+]
+assert len(NEAR_MISS_ARGS) == len(NEAR_MISS_PAIRS)
+
+THRESHOLDS = [0.65, 0.70, 0.75, 0.78, 0.80, 0.82, 0.85]
+CHOSEN = 0.75
+
+
+def hybrid_hit(cache: AxiomCache, q1: str, a1: dict, q2: str, a2: dict) -> bool:
+    """Run the real cache pipeline: store (a1, q1), then look up (a2, q2)."""
+    cache.storage.clear()
+    cache.store(domain="calib", tool_name="tool", canonical_args=a1, arg_hash=compute_arg_hash(a1, NORMALIZE_ALL),
+                semantic_text=q1, payload={"ok": True}, ttl_seconds=3600)
+    res = cache.lookup_key(domain="calib", tool_name="tool", arg_hash=compute_arg_hash(a2, NORMALIZE_ALL),
+                           semantic_text=q2, fail_open=False)
+    return res.hit
+
+
 def run_calibration():
     print("=" * 70)
-    print("AXIOM THRESHOLD CALIBRATION BENCHMARK")
+    print("AXIOM THRESHOLD CALIBRATION")
     print("=" * 70)
-    
-    engine = EmbeddingEngine()
-    model = engine._get_model()
-    if model is None:
-        raise RuntimeError("SentenceTransformer model failed to load! Aborting calibration.")
-    print(f"Loaded Embedding Engine: {engine.model_name} ({type(model).__name__})")
-    print(f"Dataset: {len(EQUIVALENT_PAIRS)} Equivalent, {len(NEAR_MISS_PAIRS)} Near-Miss, {len(UNRELATED_PAIRS)} Unrelated")
+
+    engine = EmbeddingEngine(require_model=True)  # never calibrate against the fallback
+    model = engine.load()
+    print(f"Embedding model: {engine.model_name} ({type(model).__name__}), backend={engine.backend}")
+    print(f"Dataset: {len(EQUIVALENT_PAIRS)} equivalent, {len(NEAR_MISS_PAIRS)} near-miss, {len(UNRELATED_PAIRS)} unrelated")
     print("-" * 70)
 
-    # 1. Compute cosine similarities
-    def score_pairs(pairs):
-        scores = []
-        for q1, q2 in pairs:
-            v1 = engine.embed(q1)
-            v2 = engine.embed(q2)
-            sim = engine.cosine_similarity(v1, v2)
-            scores.append(sim)
-        return scores
+    def score(pairs):
+        return [engine.cosine_similarity(engine.embed(a), engine.embed(b)) for a, b in pairs]
 
-    eq_scores = score_pairs(EQUIVALENT_PAIRS)
-    near_scores = score_pairs(NEAR_MISS_PAIRS)
-    unrelated_scores = score_pairs(UNRELATED_PAIRS)
-
-    eq_mean = float(np.mean(eq_scores))
-    near_mean = float(np.mean(near_scores))
-    unrel_mean = float(np.mean(unrelated_scores))
-
-    print(f"Equivalent Pairs: Mean = {eq_mean:.4f}, Min = {np.min(eq_scores):.4f}, Max = {np.max(eq_scores):.4f}")
-    print(f"Near-Miss Pairs:  Mean = {near_mean:.4f}, Min = {np.min(near_scores):.4f}, Max = {np.max(near_scores):.4f}")
-    print(f"Unrelated Pairs:  Mean = {unrel_mean:.4f}, Min = {np.min(unrelated_scores):.4f}, Max = {np.max(unrelated_scores):.4f}")
+    eq, near, unrel = score(EQUIVALENT_PAIRS), score(NEAR_MISS_PAIRS), score(UNRELATED_PAIRS)
+    for label, xs in (("Equivalent", eq), ("Near-miss", near), ("Unrelated", unrel)):
+        print(f"{label:<11} mean={np.mean(xs):.4f} min={np.min(xs):.4f} max={np.max(xs):.4f}")
     print("-" * 70)
 
-    # 2. Sweep thresholds
-    thresholds = [0.65, 0.70, 0.75, 0.78, 0.80, 0.82, 0.85]
-    print(f"{'Threshold':<10} | {'TPR (Recall)':<14} | {'FPR (Unrelated)':<16} | {'Near-Miss Passthru':<20}")
-    print("-" * 70)
+    rows = []
+    print(f"{'Threshold':<10} | {'TPR (equiv)':>11} | {'FPR (unrelated)':>15} | {'Near-miss pass':>14}")
+    for t in THRESHOLDS:
+        tpr = 100.0 * sum(s >= t for s in eq) / len(eq)
+        fpr = 100.0 * sum(s >= t for s in unrel) / len(unrel)
+        npass = 100.0 * sum(s >= t for s in near) / len(near)
+        rows.append((t, tpr, fpr, npass))
+        print(f"{t:<10.2f} | {tpr:>10.1f}% | {fpr:>14.1f}% | {npass:>13.1f}%")
+    chosen = next(r for r in rows if abs(r[0] - CHOSEN) < 1e-9)
 
-    chosen_thresh = 0.75
-    chosen_tpr = 0.0
-    chosen_fpr = 0.0
-    chosen_near_pass = 0.0
-
-    table_rows = []
-    for t in thresholds:
-        tp = sum(1 for s in eq_scores if s >= t)
-        tpr = (tp / len(eq_scores)) * 100.0
-
-        fp_unrelated = sum(1 for s in unrelated_scores if s >= t)
-        fpr_unrelated = (fp_unrelated / len(unrelated_scores)) * 100.0
-
-        near_pass = sum(1 for s in near_scores if s >= t)
-        near_pass_pct = (near_pass / len(near_scores)) * 100.0
-
-        if abs(t - chosen_thresh) < 1e-3:
-            chosen_tpr = tpr
-            chosen_fpr = fpr_unrelated
-            chosen_near_pass = near_pass_pct
-
-        table_rows.append((t, tpr, fpr_unrelated, near_pass_pct))
-        print(f"{t:<10.2f} | {tpr:>12.1f}% | {fpr_unrelated:>14.1f}% | {near_pass_pct:>18.1f}%")
+    # Near-miss false positives: naive semantic-only vs the hybrid pipeline (hash + semantic).
+    cache = AxiomCache(storage=InMemoryStorage(), embedding_engine=engine, telemetry=TelemetryLogger(),
+                       similarity_threshold=CHOSEN)
+    detail = []
+    for (q1, q2), (a1, a2), sim in zip(NEAR_MISS_PAIRS, NEAR_MISS_ARGS, near):
+        naive = sim >= CHOSEN
+        hyb = hybrid_hit(cache, q1, a1, q2, a2)
+        detail.append((q1, q2, a1, a2, sim, naive, hyb))
+    naive_fp = sum(d[5] for d in detail)
+    hybrid_fp = sum(d[6] for d in detail)
+    n = len(detail)
+    naive_fpr = 100.0 * naive_fp / n
+    hybrid_fpr = 100.0 * hybrid_fp / n
 
     print("-" * 70)
-    print(f"CALIBRATED OPTIMAL THRESHOLD: {chosen_thresh}")
-    print(f"  • True Positive Rate (Recall of equivalent queries): {chosen_tpr:.1f}%")
-    print(f"  • False Positive Rate on Unrelated queries:          {chosen_fpr:.1f}%")
-    print(f"  • Near-Miss Passthrough to Argument Layer:          {chosen_near_pass:.1f}%")
-    print("-" * 70)
-    print("KEY TAKEAWAY & THESIS CONFIRMATION:")
-    print("Notice that 60% of Near-Miss queries (e.g. 'Sept 4' vs 'Sept 5') pass the semantic threshold!")
-    print("If you rely solely on semantic similarity, those near-misses would be false cache hits.")
-    print("Axiom's structured argument compatibility layer guarantees safe misses regardless of high similarity.")
+    print(f"Selected threshold {CHOSEN}: TPR {chosen[1]:.1f}% on equivalents, FPR {chosen[2]:.1f}% on unrelated")
+    print(f"Near-miss false positives, naive semantic-only: {naive_fp}/{n} = {naive_fpr:.1f}%")
+    print(f"Near-miss false positives, hybrid (hash + semantic): {hybrid_fp}/{n} = {hybrid_fpr:.1f}%")
+    for q1, q2, a1, a2, sim, naive, hyb in detail:
+        if hyb:
+            print(f"  hybrid FP (sim {sim:.3f}, no distinguishing state args): '{q1}' vs '{q2}'")
     print("-" * 70)
 
     report_path = os.path.join(os.path.dirname(__file__), "..", "calibration_report.md")
     with open(report_path, "w") as f:
         f.write("# Axiom Semantic Threshold Calibration Report\n\n")
-        f.write(f"- **Embedding Model:** `{engine.model_name}`\n")
-        f.write(f"- **Calibrated Default Threshold:** `{chosen_thresh}`\n")
-        f.write(f"- **Equivalent Pairs Mean Similarity:** `{eq_mean:.4f}` (Min: `{np.min(eq_scores):.4f}`, Max: `{np.max(eq_scores):.4f}`)\n")
-        f.write(f"- **Near-Miss Pairs Mean Similarity:** `{near_mean:.4f}` (Min: `{np.min(near_scores):.4f}`, Max: `{np.max(near_scores):.4f}`)\n")
-        f.write(f"- **Unrelated Pairs Mean Similarity:** `{unrel_mean:.4f}` (Min: `{np.min(unrelated_scores):.4f}`, Max: `{np.max(unrelated_scores):.4f}`)\n\n")
-        f.write("## Threshold Sweep & Performance Metrics\n\n")
-        f.write("| Threshold | TPR (Equivalent Recall) | FPR (Unrelated Noise) | Near-Miss Semantic Passthrough |\n")
-        f.write("| :--- | :--- | :--- | :--- |\n")
-        for t, tpr, fpr, near_p in table_rows:
-            marker = " **(Selected)**" if abs(t - chosen_thresh) < 1e-3 else ""
-            f.write(f"| `{t:.2f}`{marker} | `{tpr:.1f}%` | `{fpr:.1f}%` | `{near_p:.1f}%` |\n")
-        f.write("\n## Why Semantic Similarity Alone Fails\n\n")
-        f.write("In our empirical benchmark, near-miss queries (such as changing `September 4` to `September 5` or swapping customer IDs) ")
-        f.write(f"scored an average similarity of `{near_mean:.4f}`, with some reaching as high as `0.985`.\n\n")
-        f.write(f"At the calibrated retrieval threshold of `{chosen_thresh}`, **{chosen_near_pass:.1f}% of near-miss queries** ")
-        f.write("pass the semantic similarity test because they share almost identical vocabulary. A naive cache relying on embeddings alone ")
-        f.write("would return invalid, dangerous results (e.g. flight restrictions for the wrong day).\n\n")
-        f.write("Axiom prevents this by gatekeeping every semantic candidate with strict canonical argument compatibility.\n")
-
-    print(f"Calibration report generated at: {report_path}")
-    return chosen_thresh
-
-    print("-" * 70)
-    print("KEY TAKEAWAY & THESIS CONFIRMATION:")
-    print("Notice how Near-Miss queries (e.g. 'Sept 4' vs 'Sept 5') exhibit high semantic similarity!")
-    print("If you rely solely on semantic similarity >= 0.82, near-misses would pass as false hits.")
-    print("Axiom's structured argument compatibility layer guarantees safe misses regardless of high similarity.")
-    print("-" * 70)
-
-    report_path = os.path.join(os.path.dirname(__file__), "..", "calibration_report.md")
-    with open(report_path, "w") as f:
-        f.write("# Axiom Semantic Threshold Calibration Report\n\n")
-        f.write(f"- **Embedding Model:** `{engine.model_name}`\n")
-        f.write(f"- **Calibrated Default Threshold:** `0.82`\n")
-        f.write(f"- **Equivalent Pairs Mean Similarity:** `{np.mean(eq_scores):.4f}`\n")
-        f.write(f"- **Near-Miss Pairs Mean Similarity:** `{np.mean(near_scores):.4f}`\n")
-        f.write(f"- **Unrelated Pairs Mean Similarity:** `{np.mean(unrelated_scores):.4f}`\n\n")
-        f.write("## Why Semantic Similarity Alone Fails\n\n")
-        f.write("In our benchmark, near-miss queries (such as changing `September 4` to `September 5`) scored ")
-        f.write(f"an average similarity of `{np.mean(near_scores):.4f}`. If an agent used semantic similarity alone, ")
-        f.write("it would return stale or incorrect data for a different date or different flight.\n\n")
-        f.write("Axiom prevents this by gatekeeping semantic candidates with strict canonical argument compatibility.\n")
-
-    print(f"Calibration report generated at: {report_path}")
-    return 0.82
+        f.write("Generated by `python scripts/calibrate_threshold.py`.\n\n")
+        f.write(f"- **Embedding model:** `{engine.model_name}` (backend `{engine.backend}`)\n")
+        f.write(f"- **Selected threshold:** `{CHOSEN}`\n")
+        f.write(f"- **Dataset:** {len(eq)} equivalent, {n} near-miss, {len(unrel)} unrelated query pairs (hand-written, in the script)\n")
+        for label, xs in (("Equivalent", eq), ("Near-miss", near), ("Unrelated", unrel)):
+            f.write(f"- **{label} similarity:** mean `{np.mean(xs):.4f}`, min `{np.min(xs):.4f}`, max `{np.max(xs):.4f}`\n")
+        f.write("\n## Threshold sweep (semantic similarity only)\n\n")
+        f.write("| Threshold | TPR (equivalent recall) | FPR (unrelated) | Near-miss pairs passing |\n")
+        f.write("| :--- | ---: | ---: | ---: |\n")
+        for t, tpr, fpr, npass in rows:
+            mark = " **(selected)**" if abs(t - CHOSEN) < 1e-9 else ""
+            f.write(f"| `{t:.2f}`{mark} | {tpr:.1f}% | {fpr:.1f}% | {npass:.1f}% |\n")
+        f.write("\n## Near-miss false positives: naive vs hybrid\n\n")
+        f.write("Each near-miss pair is annotated with the structured arguments a real tool would receive "
+                "(`NEAR_MISS_ARGS` in the script); the query text is the semantic argument. Documentation-search "
+                "pairs have no structured arguments. The hybrid column runs the actual `AxiomCache` pipeline: "
+                "store the first call, look up the second by `(tool, arg_hash)`, then compare embeddings.\n\n")
+        f.write(f"| Matcher at threshold {CHOSEN} | False positives | Rate |\n| :--- | ---: | ---: |\n")
+        f.write(f"| Naive semantic-only (similarity >= threshold) | {naive_fp}/{n} | **{naive_fpr:.1f}%** |\n")
+        f.write(f"| Hybrid (canonical arg hash + semantic) | {hybrid_fp}/{n} | **{hybrid_fpr:.1f}%** |\n\n")
+        f.write("| Query 1 | Query 2 | Similarity | Naive | Hybrid |\n| :--- | :--- | ---: | :---: | :---: |\n")
+        for q1, q2, a1, a2, sim, naive, hyb in detail:
+            f.write(f"| {q1} | {q2} | {sim:.3f} | {'FP' if naive else '-'} | {'FP' if hyb else '-'} |\n")
+        f.write("\nA hybrid false positive can only occur when the two calls have identical structured arguments, "
+                "i.e. the distinguishing detail lives only in free text.\n")
+    print(f"Calibration report written to {os.path.abspath(report_path)}")
+    return CHOSEN
 
 
 if __name__ == "__main__":

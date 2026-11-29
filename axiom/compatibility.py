@@ -1,35 +1,25 @@
-"""Recursive argument compatibility checking for Axiom.
+"""Argument canonicalization, hashing and compatibility checking for Axiom.
 
-Enforces that semantic similarity alone is insufficient for cache hits.
-Canonical tool arguments must be compatible, with strict identity checking
-for key state fields (dates, locations, sites, IDs) and normalization
-for formatting, whitespace, and case.
+State (exact) arguments are hashed (SHA-256 of their canonical JSON); two calls can only
+share a cache entry if their hashes are equal. By default values are compared exactly:
+only key order and the int/float spelling of whole numbers are ignored. Lossy
+normalization - case, whitespace, URL scheme/www/trailing slash, complete dates - is
+opt-in per argument (`normalize_keys`), because folding two genuinely different values
+into one key makes a cache return the wrong result. `check_argument_compatibility` is the
+pairwise, always-normalizing form used by the legacy request API.
 """
 
 from __future__ import annotations
+import hashlib
+import json
 import re
-from typing import Any, Dict, Optional, Set, Tuple
 from datetime import datetime
+from typing import Any, Dict, Iterable, Optional, Set, Tuple
 
 try:
     from dateutil import parser as date_parser
 except ImportError:
     date_parser = None
-
-
-# Keys that must match strictly and must never be approximated
-EXACT_MATCH_KEYS: Set[str] = {
-    "date",
-    "location",
-    "site",
-    "account_id",
-    "resource_id",
-    "id",
-    "day",
-    "month",
-    "year",
-    "target",
-}
 
 
 def _normalize_string(val: str, key_hint: Optional[str] = None) -> str:
@@ -45,9 +35,14 @@ def _normalize_string(val: str, key_hint: Optional[str] = None) -> str:
 
     # Date normalization if dateutil is available
     if key_hint in {"date", "day"} and date_parser is not None:
+        # Only a complete date (year, month and day all written) is rewritten. dateutil
+        # fills missing parts from a default, so parse against two defaults that differ in
+        # every part: if the results disagree, something was missing and the text is kept.
         try:
-            dt = date_parser.parse(s, fuzzy=False)
-            return dt.strftime("%Y-%m-%d")
+            d1 = date_parser.parse(s, fuzzy=False, default=datetime(2000, 1, 1))
+            d2 = date_parser.parse(s, fuzzy=False, default=datetime(2001, 2, 2))
+            if d1.date() == d2.date():
+                return d1.strftime("%Y-%m-%d")
         except Exception:
             pass
 
@@ -146,3 +141,71 @@ def check_argument_compatibility(
             return False, reason
 
     return True, None
+
+
+NORMALIZE_ALL = ("*",)
+"""Pass as `normalize_keys` to normalize every argument (legacy request API)."""
+
+
+def _canonical_number(value: float) -> Any:
+    # 1.0 and 1 are the same JSON number to most clients; anything else stays exact.
+    if value.is_integer() and abs(value) < 2**53:
+        return int(value)
+    return value
+
+
+def canonicalize_value(value: Any, key_hint: Optional[str] = None) -> Any:
+    """Lossy canonical form of a value: strings are trimmed, lower-cased, whitespace-collapsed,
+    URL- and date-normalized (same rules as `check_argument_compatibility`)."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        # Exact: converting through float would merge distinct large integers (e.g. 2**60 and 2**60 + 1).
+        return value
+    if isinstance(value, float):
+        return _canonical_number(value)
+    if isinstance(value, str):
+        return _normalize_string(value, key_hint)
+    if isinstance(value, (list, tuple)):
+        return [canonicalize_value(v, key_hint) for v in value]
+    if isinstance(value, dict):
+        return {str(k): canonicalize_value(v, str(k)) for k, v in value.items()}
+    return str(value)
+
+
+def exact_value(value: Any) -> Any:
+    """Canonical form that preserves every distinction: strings verbatim, numbers exact."""
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return _canonical_number(value)
+    if isinstance(value, (list, tuple)):
+        return [exact_value(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): exact_value(v) for k, v in value.items()}
+    return str(value)
+
+
+def canonicalize_args(args: Dict[str, Any], normalize_keys: Optional[Iterable[str]] = None) -> Dict[str, Any]:
+    """Canonicalize top-level arguments. Arguments named in `normalize_keys` (or all of them
+    when it contains "*") get lossy normalization; every other argument is kept exact."""
+    norm = set(normalize_keys or ())
+    everything = "*" in norm
+    return {
+        str(k): (canonicalize_value(v, str(k)) if everything or str(k) in norm else exact_value(v))
+        for k, v in (args or {}).items()
+    }
+
+
+def canonical_json(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+
+
+def compute_arg_hash(args: Dict[str, Any], normalize_keys: Optional[Iterable[str]] = None) -> str:
+    """SHA-256 hex digest of the canonical JSON of the (state) arguments."""
+    return hashlib.sha256(canonical_json(canonicalize_args(args, normalize_keys)).encode("utf-8")).hexdigest()
+
+
+def normalize_semantic_text(text: str) -> str:
+    """Light normalization of free-text (semantic) arguments: trim, lower-case, collapse whitespace."""
+    return re.sub(r"\s+", " ", (text or "").strip().lower())

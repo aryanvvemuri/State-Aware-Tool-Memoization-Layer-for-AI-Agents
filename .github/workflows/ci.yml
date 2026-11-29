@@ -1,4 +1,4 @@
-name: Axiom CI & Verification Benchmark
+name: Axiom CI
 
 on:
   push:
@@ -12,6 +12,9 @@ jobs:
     runs-on: ubuntu-latest
     env:
       PYTHONPATH: .
+      HF_HOME: ${{ github.workspace }}/.hf_cache
+      # Fail instead of silently degrading if the embedding model cannot be loaded.
+      AXIOM_REQUIRE_MODEL: "1"
 
     steps:
       - name: Check out repository
@@ -28,36 +31,71 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Pre-download SentenceTransformer Model
+      - name: Cache SentenceTransformer model
+        uses: actions/cache@v4
+        with:
+          path: .hf_cache
+          key: hf-all-MiniLM-L6-v2-v1
+
+      - name: Download SentenceTransformer model
+        env:
+          HF_HUB_OFFLINE: "0"
+          TRANSFORMERS_OFFLINE: "0"
         run: |
           python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('all-MiniLM-L6-v2')"
 
-      - name: Run Pytest Suite (16 Deterministic Tests)
-        run: |
-          pytest -v tests/
+      - name: Run test suite
+        run: pytest -v tests/
 
-      - name: Run Threshold Calibration Benchmark
-        run: |
-          python scripts/calibrate_threshold.py
+      - name: Run threshold calibration
+        run: python scripts/calibrate_threshold.py
 
-      - name: Run End-to-End Demo Suite
-        run: |
-          python scripts/run_demo.py --fast
+      - name: Run proxy benchmark (real MCP client -> proxy -> mock upstream)
+        run: python scripts/benchmark.py
 
-      - name: Publish Verification Report to Job Summary
+      - name: Run end-to-end demo
+        run: python scripts/run_demo.py --fast | tee demo_output.txt
+
+      - name: Publish reports to job summary
         if: always()
         run: |
-          echo "## ⚡ Axiom CI & Verification Benchmark Summary" >> $GITHUB_STEP_SUMMARY
+          echo "## Axiom CI summary" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
-          echo "This report was generated automatically on GitHub Actions to provide public, reproducible proof of Axiom's test suite, calibration metrics, and demo performance." >> $GITHUB_STEP_SUMMARY
+          if [ -f benchmark_report.md ]; then cat benchmark_report.md >> $GITHUB_STEP_SUMMARY; fi
           echo "" >> $GITHUB_STEP_SUMMARY
-          
-          if [ -f calibration_report.md ]; then
-            cat calibration_report.md >> $GITHUB_STEP_SUMMARY
+          if [ -f calibration_report.md ]; then cat calibration_report.md >> $GITHUB_STEP_SUMMARY; fi
+          echo "" >> $GITHUB_STEP_SUMMARY
+          if [ -f demo_output.txt ]; then
+            echo "## Demo output" >> $GITHUB_STEP_SUMMARY
+            echo '```text' >> $GITHUB_STEP_SUMMARY
+            cat demo_output.txt >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
           fi
-          
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "## 🚀 Automated Demo Execution Log" >> $GITHUB_STEP_SUMMARY
-          echo '```text' >> $GITHUB_STEP_SUMMARY
-          python scripts/run_demo.py --fast >> $GITHUB_STEP_SUMMARY
-          echo '```' >> $GITHUB_STEP_SUMMARY
+
+  real-upstream:
+    # Real page loads through the Playwright MCP server. Depends on the network and on
+    # third-party sites, so it reports but never fails the build.
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      PYTHONPATH: .
+      AXIOM_PLAYWRIGHT_EXTRA_ARGS: "--no-sandbox"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: "pip"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Benchmark against Playwright MCP (real browser, real pages)
+        run: python scripts/benchmark_real.py
+      - name: Publish report to job summary
+        if: always()
+        run: |
+          if [ -f benchmark_real_report.md ]; then cat benchmark_real_report.md >> $GITHUB_STEP_SUMMARY; fi

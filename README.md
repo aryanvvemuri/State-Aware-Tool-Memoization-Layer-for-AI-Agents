@@ -1,246 +1,172 @@
-# Axiom: State-Aware Tool Memoization Layer for GrokBot
+# Axiom: State-Aware Tool Memoization Layer for AI Agents
 
 [![CI](https://github.com/aryanvvemuri/State-Aware-Tool-Memoization-Layer-for-AI-Agents/actions/workflows/ci.yml/badge.svg)](https://github.com/aryanvvemuri/State-Aware-Tool-Memoization-Layer-for-AI-Agents/actions/workflows/ci.yml)
 
-> **"Semantic similarity alone is not sufficient for cache correctness. Axiom combines semantic matching with canonical tool arguments, freshness, and invalidation metadata to determine whether a previous tool execution can safely be reused."**
+Axiom is a **caching MCP proxy**. It sits between MCP clients (agents) and one or more upstream
+MCP servers, forwards their tools unchanged, and intercepts `tools/call` to:
 
----
+- **serve repeated calls from cache**, keyed by a canonical hash of the exact arguments and
+  optionally widened by SentenceTransformers similarity on free-text arguments;
+- **coalesce concurrent identical calls** from any number of agents into one upstream execution;
+- **invalidate by tag** when a mutating tool succeeds;
+- **fail open**: any cache error forwards the call as if Axiom were not there.
 
-## 1. Problem
-
-Modern multi-agent architectures (such as GrokBot) empower autonomous agents to share a computer, browse the web, interact with remote APIs, and hand off tasks. However, multiple agents frequently encounter identical or overlapping sub-tasks (e.g. retrieving FAA flight restrictions, inspecting cloud infrastructure, or querying financial filings).
-
-Without coordination, each agent executes the same expensive browser navigation or API traversal repeatedly:
-- High latency overhead (8–15 seconds per browser lookup)
-- Wasted API rate limits and token budgets
-- Redundant external network traffic
-
----
-
-## 2. Existing Limitation: Why Semantic Similarity Fails
-
-Naive agent caching relies solely on embedding cosine similarity:
-```python
-# INSUFFICIENT AND UNSAFE
-if embedding_similarity(query, candidate.semantic_key) >= threshold:
-    return cached_payload
-```
-
-In agent tool execution, **semantic similarity alone causes catastrophic cache corruption**:
-- **Date Changes**: *"Find FAA restrictions near Boca Chica for September 4"* and *"Find FAA restrictions near Boca Chica for September 5"* have a semantic similarity of **0.93+**, yet returning Sept 4 data for Sept 5 is hazardous.
-- **Entity & Resource IDs**: *"Check payment intent pi_1234"* and *"Check payment intent pi_5678"* have **0.95+** similarity.
-- **Environment Drift**: *"Status of worker node on prod"* vs. *"Status of worker node on staging"*.
-
----
-
-## 3. What Axiom Is
-
-> **GrokBot provides shared access to a computer and supports multi-agent workflows; Axiom adds a shared layer for reusing expensive tool executions across those agents.**
-
-Axiom operates as a lightweight, non-invasive Model Context Protocol (MCP) server that memoizes **tool executions** (not LLM prose). It evaluates a multi-factor correctness condition before returning any cached observation:
-
-```python
-safe_hit = (
-    semantic_similarity >= threshold
-    and same_tool
-    and arguments_compatible
-    and not_expired
-    and not_invalidated
-)
-```
+Agents need no prompt changes or special tools: point the MCP client at Axiom instead of the
+upstream server.
 
 ```text
-                   GrokBot Agent A (research-bot)      GrokBot Agent B (ops-bot)
-                                  │                               │
-                                  └───────────────┬───────────────┘
-                                                  │ MCP (SSE / stdio)
-                                                  ▼
-                                       ┌─────────────────────┐
-                                       │  Axiom MCP Server   │
-                                       └──────────┬──────────┘
-                                                  │
-                                 ┌────────────────┼────────────────┐
-                                 ▼                ▼                ▼
-                              Semantic          State            TTL &
-                              Retrieval       Matching        Invalidation
-                         (MiniLM Embeddings)  (Canonical Args) (Tombstoning)
-                                 │                │                │
-                                 └────────────────┼────────────────┘
-                                                  ▼
-                                      SAFE HIT vs. SAFE MISS
-                                     (safe_hit decision gate)
-                                                  │
-                                 ┌────────────────┴────────────────┐
-                                 ▼                                 ▼
-                             SAFE HIT                          SAFE MISS
-                         (cached payload,               (reasons: argument_mismatch,
-                          latency ~100ms)                expired, invalidated, etc.)
-                                                                   │
-                                                                   ▼
-                                                            expensive_tool
-                                                            (~8-10s execution)
-                                                                   │
-                                                                   ▼
-                                                              cache_write
-                                                                   │
-                                                                   ▼
-                                                             Shared Axiom
-                                                            (Shared Memory)
+agents ── stdio / HTTP ──▶ Axiom ──▶ upstream MCP servers
+                            tools/list → forwarded
+                            tools/call → not cacheable → forward
+                                         cacheable → arg hash + cosine ≥ 0.75
+                                           hit  → cached result
+                                           miss → single-flight → upstream → store
 ```
 
----
+## Why hash + semantic, not semantic alone
 
-## 4. Key Capabilities & Design
+Embedding similarity cannot tell "September 4" from "September 5" or `ch_12345` from `ch_99999`.
+Axiom only consults similarity among records whose argument hash is already identical, so a
+paraphrased query can match but a different date or ID never can.
 
-1. **Candidate Retrieval via Local Embeddings**:
-   Uses `sentence-transformers` (`all-MiniLM-L6-v2`) locally to find semantically relevant tool execution candidates.
-2. **Recursive Structured Argument Compatibility**:
-   Strict identity matching for exact state fields (`date`, `location`, `site`, `account_id`, `resource_id`) alongside case/whitespace/URL normalization.
-3. **Domain-Specific Freshness (TTL)**:
-   Configurable TTL per domain/tool (e.g., FAA status: 10m, weather: 5m, static docs: 24h).
-4. **Tag-Based Invalidation (Tombstoning)**:
-   Purges observations across agents when external state changes without permanent destruction, enabling auditability.
-5. **Real Telemetry & Savings**:
-   Tracks actual observed timestamps and tool durations. Real latency savings are measured against true baseline executions.
-6. **Fail-Open Architecture**:
-   If the cache layer encounters any internal exception, it immediately returns a safe miss so agent execution is never blocked.
+## Results
 
----
+Numbers are copied from the report files, which the scripts in this repo generate.
 
-## 5. Repository Structure
+**Calibration** (`calibration_report.md`; 20 equivalent, 20 near-miss and 20 unrelated hand-written pairs, `all-MiniLM-L6-v2`):
 
-```text
-.
-├── axiom/
-│   ├── __init__.py
-│   ├── server.py              # MCP Server (stdio + HTTP/SSE endpoints)
-│   ├── cache.py               # Core AxiomCache decision engine
-│   ├── compatibility.py       # Recursive argument compatibility checker
-│   ├── models.py              # Pydantic schemas and event types
-│   ├── embeddings.py          # Sentence-transformers and cosine similarity
-│   ├── telemetry.py           # Real telemetry logger & aggregate metrics
-│   ├── storage.py             # In-memory storage & candidate retrieval
-│   ├── mock_tools.py          # Deterministic expensive browser tool (~8s)
-│   ├── config.py              # Domain TTL policies & server config
-│   └── requirements.txt       # Python dependencies
-├── dashboard/
-│   └── app.py                 # Streamlit live telemetry & playground
-├── scripts/
-│   ├── calibrate_threshold.py # Empirical similarity calibration script
-│   └── run_demo.py            # Automated end-to-end runnable demo
-├── tests/
-│   ├── test_cache.py          # Core memoization and safety gates
-│   ├── test_compatibility.py  # Strict argument compatibility & dates
-│   ├── test_ttl.py            # TTL expiration and domain policies
-│   └── test_invalidation.py   # Tag tombstoning and re-query misses
-└── README.md
-```
+| Metric at threshold 0.75 | Value |
+| :--- | ---: |
+| TPR on equivalent paraphrases | 90.0% |
+| FPR on unrelated pairs | 0.0% |
+| Near-miss false positives, naive semantic-only matching | 12/20 (60.0%) |
+| Near-miss false positives, hybrid (arg hash + semantic) | 0/20 (0.0%) |
 
----
+18 of the 20 near-miss pairs differ in a hashed argument; the other 2 have no structured
+arguments and fell below the threshold on similarity alone (0.705 and 0.742).
 
-## 6. Getting Started
+**Mock upstream** (`benchmark_report.md`, macOS arm64). The upstream is a local mock MCP server
+with an injected 8 s delay standing in for a slow tool; it does not measure a real service.
 
-### Installation
+| Scenario | Samples | Median | p95 |
+| :--- | ---: | ---: | ---: |
+| Direct to upstream, no proxy | 3 | 8.01 s | 8.03 s |
+| Through proxy, cache miss | 3 | 8.01 s | 8.14 s |
+| Through proxy (HTTP), cache hit, exact-args tool | 50 | 2.2 ms | 3.4 ms |
+| Through proxy (HTTP), cache hit, paraphrased query (embedding cached) | 50 | 2.2 ms | 3.1 ms |
+| Through proxy (HTTP), cache hit, first-seen paraphrase (embedding computed) | 8 | 7.5 ms | 9.8 ms |
+| Through proxy (stdio), cache hit, exact-args tool | 50 | 0.8 ms | 1.0 ms |
+
+| Coalesced fan-out (separate client sessions, identical uncached call) | Wall time | Upstream executions |
+| :--- | ---: | ---: |
+| 5 concurrent sessions | 8.03 s | 1 |
+| 10 concurrent sessions | 8.04 s | 1 |
+
+A cache hit cuts the call from 8.01 s to 2.2 ms (~3,600x); coalescing keeps N simultaneous
+identical calls to one upstream execution.
+
+**Real upstream** (`benchmark_real_report.md`, macOS arm64). The same proxy in front of the
+Playwright MCP server: every upstream execution is a real headless-Chrome page load, with no
+injected delay.
+
+| Real page reads through Playwright MCP | Result |
+| :--- | ---: |
+| Uncached page read through proxy, median of 10 pages | 708.0 ms |
+| Cache hit, median of 10 pages (30 hits each) | 2.7 ms |
+| Speed-up of a hit over a miss (ratio of medians) | 264x |
+| 5 concurrent sessions, same uncached page: upstream page loads | 1 |
+| Scripted 4-agent workload, 40 page reads: page loads avoided | 32 of 40 (80%) |
+
+The speed-up is smaller than the mock's because a real page load takes about 0.7 s, not 8 s;
+hit latency is the same. The 80% reflects the scripted workload's overlap, not a recorded agent
+trace. The benchmark caches a self-contained read (open tab, load, return text, close) rather
+than `browser_navigate`, which changes browser state and is not safe to cache.
+
+## Quick start
 
 ```bash
-# Clone repository
-git clone https://github.com/aryanvvemuri/State-Aware-Tool-Memoization-Layer-for-GrokBot.git
-cd State-Aware-Tool-Memoization-Layer-for-GrokBot
-
-# Create and activate virtual environment
-python3 -m venv .venv
-source .venv/bin/activate
-
-# Install dependencies
+git clone https://github.com/aryanvvemuri/State-Aware-Tool-Memoization-Layer-for-AI-Agents.git
+cd State-Aware-Tool-Memoization-Layer-for-AI-Agents
+python3.10 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
+
+pytest tests/
+python scripts/run_demo.py --fast      # end-to-end demo through a real MCP client
+python scripts/calibrate_threshold.py  # writes calibration_report.md
+python scripts/benchmark.py            # writes benchmark_report.md
+python scripts/benchmark_real.py       # writes benchmark_real_report.md (needs Node, Chrome, network)
 ```
 
-### Running Automated Tests
+Run the proxy, then point your MCP client at it instead of the upstream:
 
 ```bash
-pytest -v tests/
+python -m axiom.server --config axiom.config.example.json                   # stdio
+python -m axiom.server --config axiom.config.example.json --transport http  # http://127.0.0.1:8000/mcp
 ```
 
-### Running Threshold Calibration
+## Configuration
 
-```bash
-python scripts/calibrate_threshold.py
+The config file is the usual `mcpServers` block plus a per-tool cache policy. Full example in
+`axiom.config.example.json`; all fields are documented in `axiom/proxy_config.py`.
+
+```json
+{
+  "mcpServers": {
+    "airspace": {
+      "command": "python",
+      "args": ["scripts/mock_upstream_server.py"],
+      "tools": {
+        "browser_lookup": {
+          "cache": true, "ttl_seconds": 600,
+          "semantic_args": ["query"],
+          "normalize_args": ["site", "location", "date"],
+          "tags": ["airspace:{location}:{date}"]
+        },
+        "update_airspace_notice": {"invalidates": ["airspace:{location}:{date}"]}
+      }
+    }
+  },
+  "axiom": {"similarity_threshold": 0.75, "storage": "memory"}
+}
 ```
 
-### Running the End-to-End Demo
+Upstreams use `command`/`args`/`env` (stdio) or `url`/`headers` (streamable HTTP). With several
+upstreams, tools are exposed as `<server>__<tool>`.
 
-```bash
-# Run full demo with real ~8s tool delays
-python scripts/run_demo.py
+| Tool policy field | Meaning |
+| :--- | :--- |
+| `cache` | `true` to cache. **Caching is off by default.** |
+| `ttl_seconds` | How long an entry stays fresh |
+| `semantic_args` | Free-text arguments matched by embedding similarity; all others must match exactly |
+| `normalize_args` | Arguments compared ignoring case, whitespace, URL form and date format (`["*"]` for all). Otherwise compared verbatim |
+| `tags` | Invalidation tags for stored entries; `{arg}` is filled from the call |
+| `invalidates` | Tags cleared after this (mutating) tool succeeds |
+| `scope` | `shared` (default): all callers share entries. `caller`: entries are per caller |
 
-# Or run with fast 2s delays
-python scripts/run_demo.py --fast
-```
+- **Read-only hints.** An upstream marked `"cache_read_only": true` has its `readOnlyHint` tools
+  cached automatically. Otherwise those tools are only logged as candidates.
+- **Caller identity** is the named token from `AXIOM_AUTH_TOKENS` if set, else the client's
+  self-declared `clientInfo.name`. Without named tokens, `caller` scope is not a security boundary.
+- **Stale writes.** A read still in flight when an invalidation runs is returned but not cached.
+- **Timeouts.** `call_timeout_seconds` (default 300) fails a hung upstream call for every
+  coalesced caller.
+- **Storage.** `memory` or `sqlite`, with TTL expiry and an LRU cap (`max_records`).
+- **Embedding model.** If `all-MiniLM-L6-v2` cannot load, Axiom warns, reports
+  `embedding_backend: "fallback"` and matches semantic arguments exactly. Set
+  `AXIOM_REQUIRE_MODEL=1` to refuse to start instead.
 
-### Launching the Live Telemetry Dashboard
+## Security
 
-```bash
-streamlit run dashboard/app.py
-```
+- HTTP mode binds `127.0.0.1` by default and sends no CORS headers.
+- Binding a non-loopback address requires `AXIOM_AUTH_TOKEN` or
+  `AXIOM_AUTH_TOKENS="alice=tok1,bob=tok2"`; every HTTP request then needs
+  `Authorization: Bearer <token>`.
+- No HTTP endpoint writes to or invalidates the cache; `/health`, `/stats` and `/telemetry` are
+  read-only.
 
----
+## Limitations
 
-## 7. Empirical Threshold Calibration
-
-To prevent arbitrary threshold selection, Axiom includes an empirical calibration benchmark (`scripts/calibrate_threshold.py`) evaluating 60 query pairs with `all-MiniLM-L6-v2`:
-- **Equivalent Pairs Mean Similarity**: `0.8584` (Min: `0.6611`, Max: `0.9480`)
-- **Near-Miss Pairs Mean Similarity**: `0.7927` (Min: `0.5107`, Max: `0.9847`)
-- **Unrelated Pairs Mean Similarity**: `0.0265` (Min: `-0.1836`, Max: `0.1881`)
-
-### The Calibration Insight: Why Semantic Similarity Inverts Safety
-At the calibrated retrieval threshold of **`0.75`**:
-- **90.0% Recall (TPR)** on true equivalent paraphrases.
-- **0.0% False Positives (FPR)** on unrelated queries.
-- **60.0% Near-Miss Passthrough**: 60% of near-miss queries (e.g. changing `September 4` to `September 5` or swapping resource IDs) pass the semantic similarity check because they share ~90% identical tokens.
-
-This empirically proves Axiom's thesis: **semantic retrieval must act strictly as a high-recall candidate filter, while structured canonical argument compatibility guarantees correctness and safety**.
-
----
-
-## 8. Measured Demo Results
-| :--- | :--- | :--- | :--- | :--- |
-| **Demo 1 (Bot A)** | *"Find FAA restrictions around Boca Chica for Sept 4"* | **8,012 ms** | Cache Miss → Tool Executed → Write | Stored for reuse |
-| **Demo 1 (Bot B)** | *"Are there FAA airspace restrictions around Boca Chica for Sept 4?"* | **40 ms** | **SAFE HIT** (Sim: 0.913) | **197x Speedup / ~7.97s saved** |
-| **Demo 2 (Bot C)** | *"Find FAA restrictions around Boca Chica for Sept 5"* | **0.4 ms** | **SAFE MISS** (Sim: 0.985, Arg Mismatch) | **Prevented stale Sept 4 reuse** |
-| **Demo 3 (Invalidation)** | `cache_invalidate(["faa", "boca_chica"])` | **0.2 ms** | 1 Record Tombstoned | Freshness maintained |
-| **Demo 3 (Bot B Repeat)**| *"Are there FAA airspace restrictions around Boca Chica for Sept 4?"* | **4,015 ms** | Cache Miss → Fresh Tool Executed | Data updated after invalidation |
-| **Demo 4 (Concurrency)** | 5 Concurrent callers (`alpha`, `beta`, `gamma`, `delta`, `epsilon`) | **1,003 ms batch** | 1 Leader execution, 4 Coalesced | **4 tool executions avoided** |
-
----
-
-## 9. GrokBot Integration Guide
-
-To connect GrokBot agents to Axiom:
-
-1. **Run Axiom MCP Server**:
-   ```bash
-   python -m axiom.server --mode http --port 8000
-   ```
-2. **Expose with a Tunnel (or Deploy to Cloud)**:
-   ```bash
-   ngrok http 8000
-   ```
-3. **Register Custom MCP Server in GrokBot**:
-   Add MCP Server endpoint:
-   ```json
-   {
-     "mcpServers": {
-       "axiom": {
-         "url": "https://<your-ngrok-domain>.ngrok-free.app/mcp/sse"
-       }
-     }
-   }
-   ```
-4. **Agent System Instructions (for `research-bot` and `ops-bot`)**:
-   ```markdown
-   Before executing any expensive browser navigation or external API traversal:
-   1. Call `cache_lookup(query=..., domain=..., tool_name=..., canonical_args=...)`.
-   2. If `hit == true`: Reuse `payload` immediately.
-   3. If `hit == false`: Execute the real tool, then call `cache_write(query=..., domain=..., tool_name=..., canonical_args=..., payload=...)`.
-   4. When you perform an action that alters state, call `cache_invalidate(tags=[...])`.
-   ```
+- An upstream that dies is not reconnected; `/health` reports it and calls fail until restart.
+- Resources, prompts and `tools/list_changed` notifications are not proxied.
+- Coalescing is per process, and only for calls whose normalized free-text is identical.
+- Cache only calls whose result depends on nothing but their arguments.

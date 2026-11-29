@@ -1,0 +1,29 @@
+{
+  "mcpServers": {
+    "airspace": {
+      "command": "python",
+      "args": ["scripts/mock_upstream_server.py"],
+      "env": {"AXIOM_MOCK_LATENCY_SEC": "8"},
+      "cache_read_only": false,
+      "scope": "shared",
+      "tools": {
+        "browser_lookup": {
+          "cache": true,
+          "ttl_seconds": 600,
+          "semantic_args": ["query"],
+          "normalize_args": ["site", "location", "date"],
+          "tags": ["airspace:{location}:{date}"]
+        },
+        "flight_status": {"cache": true, "ttl_seconds": 120, "normalize_args": ["date"]},
+        "failing_lookup": {"cache": true},
+        "update_airspace_notice": {"invalidates": ["airspace:{location}:{date}"]}
+      }
+    }
+  },
+  "axiom": {
+    "similarity_threshold": 0.75,
+    "storage": "memory",
+    "max_records": 10000,
+    "admin_tools": false
+  }
+}

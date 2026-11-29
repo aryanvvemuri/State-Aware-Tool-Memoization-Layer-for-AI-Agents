@@ -89,7 +89,7 @@ telemetry = global_telemetry
 # Sidebar
 st.sidebar.title("⚡ Axiom Control")
 st.sidebar.markdown(
-    "**State-Aware Tool Memoization Layer for GrokBot**\n\n"
+    "**State-Aware Tool Memoization Layer for AI Agents**\n\n"
     "> *Semantic similarity alone is not sufficient for cache correctness.*"
 )
 

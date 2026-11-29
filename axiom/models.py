@@ -15,6 +15,7 @@ class MissReason(str, Enum):
     INVALIDATED = "invalidated"
     TOOL_MISMATCH = "tool_mismatch"
     DOMAIN_MISMATCH = "domain_mismatch"
+    SEMANTIC_BELOW_THRESHOLD = "semantic_below_threshold"
 
 
 class EventType(str, Enum):
@@ -24,6 +25,7 @@ class EventType(str, Enum):
     INVALIDATION = "INVALIDATION"
     SINGLE_FLIGHT_WAIT = "SINGLE_FLIGHT_WAIT"
     TOOL_EXECUTION = "TOOL_EXECUTION"
+    CACHE_ERROR = "CACHE_ERROR"
 
 
 class CacheRecord(BaseModel):
@@ -34,12 +36,23 @@ class CacheRecord(BaseModel):
     canonical_args: Dict[str, Any]
     semantic_key: str
     result_payload: Any
+    # SHA-256 of the canonical JSON of the state (exact) arguments. Storage is indexed on
+    # (domain, tool_name, arg_hash). Computed from canonical_args when left empty.
+    arg_hash: str = ""
     created_at: float = Field(default_factory=time.time)
+    last_accessed_at: float = Field(default_factory=time.time)
     ttl_seconds: int = 3600
     invalidation_tags: List[str] = Field(default_factory=list)
     provenance: Dict[str, Any] = Field(default_factory=dict)
     is_tombstoned: bool = False
+    tombstoned_at: Optional[float] = None
     embedding: Optional[List[float]] = None
+
+    def model_post_init(self, __context: Any) -> None:
+        if not self.arg_hash:
+            from axiom.compatibility import NORMALIZE_ALL, compute_arg_hash
+
+            self.arg_hash = compute_arg_hash(self.canonical_args, NORMALIZE_ALL)
 
     @property
     def is_expired(self) -> bool:
@@ -68,6 +81,10 @@ class CacheLookupResponse(BaseModel):
     record_id: Optional[str] = None
     best_similarity_seen: Optional[float] = None
     reason: Optional[str] = None
+    # How the hit was decided: "exact_args" (no semantic args), "semantic" (embedding
+    # similarity >= threshold) or "exact_text" (embedding model unavailable, so semantic
+    # args had to match exactly after normalization).
+    match: Optional[str] = None
 
 
 class CacheWriteRequest(BaseModel):
